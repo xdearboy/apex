@@ -386,3 +386,15 @@ void apex_file_cache_release(apex_file_cache_t *cache, apex_cached_file_t *file)
     }
 }
 
+void apex_file_cache_release_stream(void *cache_entry, int fd) {
+    if (cache_entry != NULL) {
+        /* Ownership of the descriptor moved to the cache entry when the file
+         * was acquired, so dropping the reference is sufficient here. */
+        apex_file_cache_release(NULL, (apex_cached_file_t *)cache_entry);
+        return;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+

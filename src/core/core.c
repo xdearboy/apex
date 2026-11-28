@@ -29,6 +29,11 @@ static void register_connection(worker_arg_t *worker, int fd, const apex_worker_
 static bool tls_handshake_step(worker_arg_t *worker, conn_t *connection);
 static void process_read_event(worker_arg_t *worker, conn_t *connection);
 static inline void flush_write(worker_arg_t *worker, conn_t *connection);
+static void sendfile_source_release(conn_t *connection);
+#if defined(__linux__) && defined(APEX_HAVE_URING)
+static bool splice_pipe_drain_to_aux(conn_t *connection);
+static void splice_pipe_close(conn_t *connection);
+#endif
 
 static int close_fd(int *fd) {
     if (*fd < 0) {
@@ -81,6 +86,14 @@ static inline uint64_t core_monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static void sendfile_source_release(conn_t *connection) {
+    apex_file_cache_release_stream(connection->sendfile_cache_entry, connection->sendfile_fd);
+    connection->sendfile_cache_entry = NULL;
+    connection->sendfile_fd = -1;
+    connection->sendfile_offset = 0;
+    connection->sendfile_remain = 0;
+}
+
 static inline void close_conn(worker_arg_t *worker, conn_t *connection) {
     if (connection->h2 != NULL) {
         h2_connection_destroy(connection);
@@ -111,15 +124,20 @@ static inline void close_conn(worker_arg_t *worker, conn_t *connection) {
         connection->pool = NULL;
     }
 
-    if (connection->sendfile_remain > 0 && connection->sendfile_fd >= 0) {
-        if (connection->sendfile_cache_entry != NULL) {
-            apex_file_cache_release(NULL, (apex_cached_file_t *)connection->sendfile_cache_entry);
-            connection->sendfile_cache_entry = NULL;
-        } else {
-            close(connection->sendfile_fd);
-        }
-        connection->sendfile_fd = -1;
+    if (connection->sendfile_fd >= 0 || connection->sendfile_cache_entry != NULL) {
+        sendfile_source_release(connection);
         connection->sendfile_remain = 0;
+    }
+    if (connection->splice_pipe_rd >= 0 || connection->splice_pipe_wr >= 0) {
+        if (connection->splice_pipe_rd >= 0) {
+            close(connection->splice_pipe_rd);
+            connection->splice_pipe_rd = -1;
+        }
+        if (connection->splice_pipe_wr >= 0) {
+            close(connection->splice_pipe_wr);
+            connection->splice_pipe_wr = -1;
+        }
+        connection->splice_pipe_pending = 0;
     }
 
     if (connection->active) {
@@ -331,6 +349,10 @@ static void register_connection(worker_arg_t *worker, int fd, const apex_worker_
     connection->sendfile_offset = 0;
     connection->sendfile_remain = 0;
     connection->sendfile_cache_entry = NULL;
+    connection->splice_pipe_rd = -1;
+    connection->splice_pipe_wr = -1;
+    connection->splice_pipe_pending = 0;
+    connection->splice_fallback = 0;
     connection->corked = 0;
     connection->is_virtual = 0;
     connection->last_activity_ms = core_monotonic_ms();
@@ -418,12 +440,8 @@ void apex_conn_write(conn_t *connection, const void *data, size_t length) {
 
 void apex_conn_sendfile_cached(conn_t *connection, int file_fd, off_t offset, size_t length, void *cache_entry) {
     if (connection == NULL || file_fd < 0 || length == 0) {
-        if (file_fd >= 0) {
-            if (cache_entry != NULL) {
-                apex_file_cache_release(NULL, (apex_cached_file_t *)cache_entry);
-            } else {
-                close(file_fd);
-            }
+        if (file_fd >= 0 || cache_entry != NULL) {
+            apex_file_cache_release_stream(cache_entry, file_fd);
         }
         return;
     }
@@ -438,13 +456,18 @@ void apex_conn_sendfile_cached(conn_t *connection, int file_fd, off_t offset, si
     }
 #if defined(__linux__)
     if (!connection->is_virtual && connection->transport == APEX_TRANSPORT_PLAIN) {
-        if (connection->sendfile_remain > 0 && connection->sendfile_fd >= 0) {
-            if (connection->sendfile_cache_entry != NULL) {
-                apex_file_cache_release(NULL, (apex_cached_file_t *)connection->sendfile_cache_entry);
-            } else {
-                close(connection->sendfile_fd);
-            }
+        if (connection->sendfile_fd >= 0 || connection->sendfile_cache_entry != NULL) {
+            sendfile_source_release(connection);
         }
+#if defined(APEX_HAVE_URING)
+        if (connection->splice_pipe_pending > 0) {
+            /* Preserve ordering if a previous response left bytes staged in the
+             * splice pipe before the new file is queued. */
+            (void)splice_pipe_drain_to_aux(connection);
+        }
+        splice_pipe_close(connection);
+        connection->splice_fallback = 0;
+#endif
         connection->sendfile_fd = file_fd;
         connection->sendfile_offset = offset;
         connection->sendfile_remain = length;
@@ -471,10 +494,8 @@ void apex_conn_sendfile_cached(conn_t *connection, int file_fd, off_t offset, si
             }
         }
     }
-    if (cache_entry != NULL) {
-        apex_file_cache_release(NULL, (apex_cached_file_t *)cache_entry);
-    } else {
-        close(file_fd);
+    if (cache_entry != NULL || file_fd >= 0) {
+        apex_file_cache_release_stream(cache_entry, file_fd);
     }
 }
 
@@ -500,6 +521,256 @@ void apex_arm_connection_output(worker_arg_t *worker, conn_t *connection) {
     }
     connection->epollout_active = 1;
 }
+
+#if defined(__linux__) && defined(APEX_HAVE_URING)
+/* io_uring splice staging: the kernel only permits splice(2) when one end is a
+ * pipe, so file -> pipe -> socket is the shortest zero-copy path. The pipe is
+ * per-connection so a stalled socket never blocks other connections. */
+#define APEX_URING_SPLICE_TAG 0x53504C4943450000ULL /* "SPLICE" */
+#define APEX_SPLICE_CHUNK (64u * 1024u)
+
+static void splice_pipe_close(conn_t *connection) {
+    if (connection->splice_pipe_rd >= 0) {
+        close(connection->splice_pipe_rd);
+        connection->splice_pipe_rd = -1;
+    }
+    if (connection->splice_pipe_wr >= 0) {
+        close(connection->splice_pipe_wr);
+        connection->splice_pipe_wr = -1;
+    }
+    connection->splice_pipe_pending = 0;
+}
+
+static bool splice_pipe_ensure(conn_t *connection) {
+    if (connection->splice_pipe_rd >= 0 && connection->splice_pipe_wr >= 0) {
+        return true;
+    }
+    splice_pipe_close(connection);
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+        return false;
+    }
+    connection->splice_pipe_rd = fds[0];
+    connection->splice_pipe_wr = fds[1];
+    connection->splice_pipe_pending = 0;
+    return true;
+}
+
+static bool splice_pipe_drain_to_aux(conn_t *connection) {
+    if (connection->splice_pipe_rd < 0 || connection->splice_pipe_pending == 0) {
+        return true;
+    }
+    char buffer[16384];
+    while (connection->splice_pipe_pending > 0) {
+        size_t want = connection->splice_pipe_pending < sizeof(buffer)
+                          ? connection->splice_pipe_pending
+                          : sizeof(buffer);
+        ssize_t got = read(connection->splice_pipe_rd, buffer, want);
+        if (got > 0) {
+            apex_conn_write(connection, buffer, (size_t)got);
+            if (connection->close_after_write) {
+                return false;
+            }
+            connection->splice_pipe_pending -= (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        connection->close_after_write = 1;
+        return false;
+    }
+    return true;
+}
+
+/* Submits one splice operation on the worker's dedicated splice ring and waits
+ * for its completion. Keeping this off the epoll poll ring means completions
+ * can never consume or delay the poll-multishot notifications that drive the
+ * worker event loop. */
+static ssize_t uring_splice_sync(worker_arg_t *worker, int fd_in, off_t off_in,
+                                 int fd_out, off_t off_out, size_t length,
+                                 unsigned int flags) {
+    if (length == 0) {
+        return 0;
+    }
+    if (length > (size_t)INT_MAX) {
+        length = (size_t)INT_MAX;
+    }
+
+    if (!worker->splice_ring_ready) {
+        int init_ret = io_uring_queue_init(8, &worker->splice_ring, 0);
+        if (init_ret < 0) {
+            /* The poll ring already proved io_uring works, so a splice-ring
+             * failure is most likely transient resource pressure. Fall back to
+             * sendfile() and retry on the next response. */
+            return (ssize_t)init_ret;
+        }
+        worker->splice_ring_ready = true;
+    }
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->splice_ring);
+    if (sqe == NULL) {
+        return -EBUSY;
+    }
+    uint64_t token = APEX_URING_SPLICE_TAG | (worker->uring_op_seq++ & 0xFFFFFFFFULL);
+    io_uring_prep_splice(sqe, fd_in, (int64_t)off_in, fd_out, (int64_t)off_out,
+                         (unsigned int)length, flags);
+    io_uring_sqe_set_data64(sqe, token);
+
+    int submitted = io_uring_submit(&worker->splice_ring);
+    if (submitted < 1) {
+        /* Submission failures are not socket backpressure; report a hard error
+         * so the caller falls back to sendfile() instead of waiting on EPOLLOUT. */
+        return -EIO;
+    }
+
+    for (;;) {
+        struct io_uring_cqe *cqe = NULL;
+        int ret = io_uring_wait_cqe(&worker->splice_ring, &cqe);
+        if (ret < 0) {
+            if (ret == -EINTR) {
+                continue;
+            }
+            return -EIO;
+        }
+        if (cqe == NULL) {
+            return -EIO;
+        }
+        uint64_t cqe_token = io_uring_cqe_get_data64(cqe);
+        ssize_t result = (ssize_t)cqe->res;
+        io_uring_cqe_seen(&worker->splice_ring, cqe);
+        if (cqe_token == token) {
+            return result;
+        }
+        /* Completion from an earlier, abandoned splice submission. */
+    }
+}
+
+static ssize_t splice_pipe_to_socket(worker_arg_t *worker, conn_t *connection,
+                                     size_t length, bool use_uring) {
+    if (use_uring) {
+        return uring_splice_sync(worker, connection->splice_pipe_rd, (off_t)-1,
+                                 connection->fd, (off_t)-1, length,
+                                 SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    }
+    ssize_t moved = splice(connection->splice_pipe_rd, NULL, connection->fd, NULL,
+                           length, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    if (moved >= 0) {
+        return moved;
+    }
+    return -(ssize_t)errno;
+}
+
+/* Failures that indicate io_uring splice is unavailable for the whole worker
+ * rather than for one particular file. */
+static bool uring_splice_permanent_failure(ssize_t result) {
+    return result == -ENOSYS || result == -EOPNOTSUPP ||
+           result == -EPERM || result == -EACCES;
+}
+
+/* Returns true when the splice path handled this pass (progress, completion,
+ * or waiting for EPOLLOUT) and sendfile() must not run. Returns false when the
+ * caller should use the sendfile() fallback. */
+static bool flush_sendfile_splice(worker_arg_t *worker, conn_t *connection) {
+    bool uring_available = worker->use_uring && !worker->uring_splice_disabled &&
+                           !connection->splice_fallback;
+
+    if (connection->splice_pipe_pending == 0) {
+        if (connection->sendfile_remain == 0) {
+            if (connection->sendfile_fd >= 0 || connection->sendfile_cache_entry != NULL) {
+                sendfile_source_release(connection);
+            }
+            splice_pipe_close(connection);
+            return true;
+        }
+        if (!uring_available) {
+            return false;
+        }
+    }
+
+    if (!splice_pipe_ensure(connection)) {
+        return false;
+    }
+
+    for (;;) {
+        if (connection->splice_pipe_pending > 0) {
+            ssize_t moved = splice_pipe_to_socket(worker, connection,
+                                                  connection->splice_pipe_pending,
+                                                  uring_available);
+            if (moved > 0) {
+                connection->splice_pipe_pending -= (size_t)moved;
+                connection->last_activity_ms = core_monotonic_ms();
+                if (connection->splice_pipe_pending == 0 && connection->sendfile_remain == 0) {
+                    sendfile_source_release(connection);
+                    splice_pipe_close(connection);
+                    return true;
+                }
+                continue;
+            }
+            if (moved == -EINTR) {
+                continue;
+            }
+            if (moved == -EAGAIN || moved == -EWOULDBLOCK) {
+                return true;
+            }
+            if (uring_splice_permanent_failure(moved)) {
+                worker->uring_splice_disabled = true;
+            }
+            connection->splice_fallback = 1;
+            if (!splice_pipe_drain_to_aux(connection)) {
+                splice_pipe_close(connection);
+                close_conn(worker, connection);
+                return true;
+            }
+            splice_pipe_close(connection);
+            return true;
+        }
+
+        if (connection->sendfile_remain == 0) {
+            sendfile_source_release(connection);
+            splice_pipe_close(connection);
+            return true;
+        }
+
+        if (!uring_available) {
+            return false;
+        }
+
+        size_t chunk = connection->sendfile_remain;
+        if (chunk > APEX_SPLICE_CHUNK) {
+            chunk = APEX_SPLICE_CHUNK;
+        }
+        ssize_t moved = uring_splice_sync(worker, connection->sendfile_fd,
+                                          connection->sendfile_offset,
+                                          connection->splice_pipe_wr, (off_t)-1,
+                                          chunk,
+                                          SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+        if (moved > 0) {
+            connection->sendfile_offset += (off_t)moved;
+            connection->sendfile_remain -= (size_t)moved;
+            connection->splice_pipe_pending += (size_t)moved;
+            connection->last_activity_ms = core_monotonic_ms();
+            continue;
+        }
+        if (moved == -EINTR) {
+            continue;
+        }
+        if (moved == -EAGAIN || moved == -EWOULDBLOCK) {
+            /* The pipe was empty, so a blocking file-side splice should not
+             * happen; fall back rather than waiting for socket writability. */
+            connection->splice_fallback = 1;
+            splice_pipe_close(connection);
+            return false;
+        }
+        if (uring_splice_permanent_failure(moved)) {
+            worker->uring_splice_disabled = true;
+        }
+        connection->splice_fallback = 1;
+        splice_pipe_close(connection);
+        return false;
+    }
+}
+#endif /* __linux__ && APEX_HAVE_URING */
 
 static inline void flush_write(worker_arg_t *worker, conn_t *connection) {
     while (connection->fd >= 0) {
@@ -584,7 +855,8 @@ static inline void flush_write(worker_arg_t *worker, conn_t *connection) {
 
 #if defined(__linux__)
     if (connection->fd >= 0 && connection->transport == APEX_TRANSPORT_PLAIN &&
-        connection->sendfile_remain > 0 && !connection->corked) {
+        (connection->sendfile_remain > 0 || connection->splice_pipe_pending > 0) &&
+        !connection->corked) {
         int cork = 1;
         setsockopt(connection->fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork));
         connection->corked = 1;
@@ -593,45 +865,40 @@ static inline void flush_write(worker_arg_t *worker, conn_t *connection) {
     if (connection->fd >= 0 && connection->transport == APEX_TRANSPORT_PLAIN &&
         connection->write_length == connection->write_offset &&
         connection->aux_length == connection->aux_offset &&
-        connection->sendfile_remain > 0) {
-        while (connection->sendfile_remain > 0) {
-            ssize_t sent = sendfile(connection->fd, connection->sendfile_fd,
-                                    &connection->sendfile_offset, connection->sendfile_remain);
-            if (sent > 0) {
-                connection->last_activity_ms = core_monotonic_ms();
-                connection->sendfile_remain -= (size_t)sent;
-                if (connection->sendfile_remain == 0) {
-                    if (connection->sendfile_cache_entry != NULL) {
-                        apex_file_cache_release(NULL, (apex_cached_file_t *)connection->sendfile_cache_entry);
-                        connection->sendfile_cache_entry = NULL;
-                    } else {
-                        close(connection->sendfile_fd);
+        (connection->sendfile_remain > 0 || connection->splice_pipe_pending > 0)) {
+        bool splice_handled = false;
+#if defined(APEX_HAVE_URING)
+        splice_handled = flush_sendfile_splice(worker, connection);
+#endif
+        if (!splice_handled) {
+            while (connection->sendfile_remain > 0) {
+                ssize_t sent = sendfile(connection->fd, connection->sendfile_fd,
+                                        &connection->sendfile_offset, connection->sendfile_remain);
+                if (sent > 0) {
+                    connection->last_activity_ms = core_monotonic_ms();
+                    connection->sendfile_remain -= (size_t)sent;
+                    if (connection->sendfile_remain == 0) {
+                        sendfile_source_release(connection);
+                        break;
                     }
-                    connection->sendfile_fd = -1;
+                    continue;
+                }
+                if (sent < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                     break;
                 }
-                continue;
+                sendfile_source_release(connection);
+                connection->sendfile_remain = 0;
+                close_conn(worker, connection);
+                return;
             }
-            if (sent < 0 && errno == EINTR) {
-                continue;
-            }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            }
-            if (connection->sendfile_cache_entry != NULL) {
-                apex_file_cache_release(NULL, (apex_cached_file_t *)connection->sendfile_cache_entry);
-                connection->sendfile_cache_entry = NULL;
-            } else {
-                close(connection->sendfile_fd);
-            }
-            connection->sendfile_fd = -1;
-            connection->sendfile_remain = 0;
-            close_conn(worker, connection);
-            return;
         }
     }
 
     if (connection->corked && connection->sendfile_remain == 0 &&
+        connection->splice_pipe_pending == 0 &&
         connection->write_length == connection->write_offset &&
         connection->aux_length == connection->aux_offset && connection->fd >= 0) {
         int cork = 0;
@@ -646,7 +913,8 @@ static inline void flush_write(worker_arg_t *worker, conn_t *connection) {
 
     bool pending = connection->write_length > connection->write_offset ||
                    connection->aux_length > connection->aux_offset ||
-                   connection->sendfile_remain > 0;
+                   connection->sendfile_remain > 0 ||
+                   connection->splice_pipe_pending > 0;
 
     if (!pending && connection->close_after_write) {
         close_conn(worker, connection);
@@ -1260,8 +1528,12 @@ static void *worker_main(void *arg) {
             struct io_uring_cqe *cqe = NULL;
             int ret = io_uring_wait_cqe_timeout(&worker->ring, &cqe, &ts);
             if (ret == 0 && cqe != NULL) {
-                /* Multishot poll notification received */
-                bool rearm_needed = !(cqe->flags & IORING_CQE_F_MORE);
+                /* Multishot poll notification received. Splice completions are
+                 * normally reaped synchronously by flush_write(); ignore any
+                 * stray completion rather than mistaking it for the poll. */
+                uint64_t tag = io_uring_cqe_get_data64(cqe);
+                bool is_poll = tag == 0x1ULL;
+                bool rearm_needed = is_poll && !(cqe->flags & IORING_CQE_F_MORE);
                 io_uring_cqe_seen(&worker->ring, cqe);
                 if (rearm_needed) {
                     struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->ring);
@@ -1272,7 +1544,11 @@ static void *worker_main(void *arg) {
                     }
                 }
                 ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
-            } else if (ret == -ETIME || ret == -EINTR) {
+            } else if (ret == -ETIME) {
+                /* Safety net: if the poll multishot was ever lost, epoll
+                 * still delivers events instead of stalling the worker. */
+                ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
+            } else if (ret == -EINTR) {
                 ready_events_count = 0;
             } else {
                 ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
@@ -1435,6 +1711,10 @@ worker_finished:
     apex_generation_release(worker->generation);
     worker->generation = NULL;
 #if defined(APEX_HAVE_URING)
+    if (worker->splice_ring_ready) {
+        io_uring_queue_exit(&worker->splice_ring);
+        worker->splice_ring_ready = false;
+    }
     if (worker->use_uring) {
         io_uring_queue_exit(&worker->ring);
         worker->use_uring = false;
@@ -1618,6 +1898,7 @@ static int prepare_worker(worker_arg_t *worker, const apex_listener_set_t *liste
     }
 #if defined(APEX_HAVE_URING)
     worker->use_uring = false;
+    worker->splice_ring_ready = false;
     int uring_ret = io_uring_queue_init(MAX_EVENTS * 2, &worker->ring, 0);
     if (uring_ret == 0) {
         struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->ring);
@@ -2179,6 +2460,10 @@ cleanup:
                 result = 1;
             }
 #if defined(APEX_HAVE_URING)
+            if (workers[index].splice_ring_ready) {
+                io_uring_queue_exit(&workers[index].splice_ring);
+                workers[index].splice_ring_ready = false;
+            }
             if (workers[index].use_uring) {
                 io_uring_queue_exit(&workers[index].ring);
                 workers[index].use_uring = false;

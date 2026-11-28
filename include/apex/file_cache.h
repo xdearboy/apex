@@ -74,6 +74,11 @@ bool apex_file_cache_acquire(apex_file_cache_t *cache, const char *path, size_t 
 /* Releases reference to the cached file. Closes descriptor if entry was evicted. */
 void apex_file_cache_release(apex_file_cache_t *cache, apex_cached_file_t *file);
 
+/* Releases a zero-copy streaming source acquired for sendfile()/splice().
+ * When cache_entry is non-NULL it drops the cache reference, otherwise the raw
+ * descriptor is closed. Both arguments may be NULL/-1 and the call is a no-op. */
+void apex_file_cache_release_stream(void *cache_entry, int fd);
+
 /* Flushes all cached descriptors across all shards */
 void apex_file_cache_flush(apex_file_cache_t *cache);
 

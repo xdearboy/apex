@@ -100,6 +100,10 @@ typedef struct conn {
     int sendfile_fd;
     off_t sendfile_offset;
     size_t sendfile_remain;
+    int splice_pipe_rd;      /* io_uring splice staging pipe, -1 when unused */
+    int splice_pipe_wr;
+    size_t splice_pipe_pending;
+    uint8_t splice_fallback;
     uint8_t corked;
     uint8_t is_virtual;
     uint64_t last_activity_ms;
@@ -230,7 +234,11 @@ struct worker_arg {
     apex_worker_metrics_t metrics;
 #if defined(APEX_HAVE_URING)
     bool use_uring;
+    bool uring_splice_disabled;
+    bool splice_ring_ready;
+    uint64_t uring_op_seq;
     struct io_uring ring;
+    struct io_uring splice_ring;
 #endif
 } __attribute__((aligned(64)));
 

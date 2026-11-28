@@ -1202,6 +1202,8 @@ static bool token_to_duration_ms(const token_t *token, uint64_t *value_ms) {
         multiplier = 60u * 1000u;
     } else if (unit_length == 1u && unit[0] == 'h') {
         multiplier = 60u * 60u * 1000u;
+    } else if (unit_length == 1u && unit[0] == 'd') {
+        multiplier = 24u * 60u * 60u * 1000u;
     } else {
         return false;
     }
