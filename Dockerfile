@@ -11,7 +11,9 @@ RUN go build -buildvcs=false -buildmode=c-shared -o libcoraza_bridge.so coraza_b
 
 # Stage 2: Compile Apex C23 engine with io_uring and HTTP/3
 FROM debian:trixie-slim AS c-builder
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i 's/Suites: trixie trixie-updates/Suites: trixie trixie-updates trixie-backports/g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && echo "deb http://deb.debian.org/debian trixie-backports main" >> /etc/apt/sources.list.d/backports.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     libssl-dev \
@@ -42,7 +44,8 @@ RUN make clean && make -j$(nproc)
 
 # Stage 3: Minimal secure runtime image (~30MB)
 FROM debian:trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN echo "deb http://deb.debian.org/debian trixie-backports main" >> /etc/apt/sources.list.d/backports.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     libssl3t64 \
     libnghttp2-14 \
     libbrotli1 \
