@@ -25,6 +25,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include <openssl/x509v3.h>
 
 static SSL_CTX *g_client_ssl_ctx = NULL;
 static pthread_once_t g_client_ssl_once = PTHREAD_ONCE_INIT;
@@ -33,9 +34,50 @@ static void init_client_ssl_ctx(void) {
     const SSL_METHOD *method = TLS_client_method();
     g_client_ssl_ctx = SSL_CTX_new(method);
     if (g_client_ssl_ctx != NULL) {
-        SSL_CTX_set_verify(g_client_ssl_ctx, SSL_VERIFY_NONE, NULL);
+        if (SSL_CTX_set_default_verify_paths(g_client_ssl_ctx) != 1) {
+            SSL_CTX_free(g_client_ssl_ctx);
+            g_client_ssl_ctx = NULL;
+            return;
+        }
+        SSL_CTX_set_verify(g_client_ssl_ctx, SSL_VERIFY_PEER, NULL);
         SSL_CTX_set_mode(g_client_ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     }
+}
+
+static SSL *connect_upstream_tls(int fd, const upstream_server_t *server, const upstream_group_t *group,
+                                 const apex_proxy_request_t *request) {
+    pthread_once(&g_client_ssl_once, init_client_ssl_ctx);
+    SSL *ssl = g_client_ssl_ctx ? SSL_new(g_client_ssl_ctx) : NULL;
+    if (ssl == NULL) {
+        return NULL;
+    }
+
+    const char *name = server->ssl_server_name;
+    if (!*name) {
+        name = group->ssl_server_name;
+    }
+    if (request != NULL && request->ssl_server_name != NULL) {
+        name = request->ssl_server_name;
+        if (!*name) {
+            SSL_free(ssl);
+            return NULL;
+        }
+    }
+    bool send_sni = *name || server->use_ssl_sni || group->use_ssl_sni || (request && request->use_ssl_sni);
+    if (!*name) {
+        name = server->peer_host;
+    }
+    unsigned char addr[sizeof(struct in6_addr)];
+    bool is_ip = inet_pton(AF_INET, name, addr) == 1 || inet_pton(AF_INET6, name, addr) == 1;
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    int identity_set = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name)
+                             : SSL_set1_host(ssl, name);
+    if (!*name || identity_set != 1 || SSL_set_fd(ssl, fd) != 1 ||
+        (send_sni && !is_ip && SSL_set_tlsext_host_name(ssl, name) != 1) || SSL_connect(ssl) != 1) {
+        SSL_free(ssl);
+        return NULL;
+    }
+    return ssl;
 }
 
 typedef struct {
@@ -1340,6 +1382,9 @@ int apex_upstream_add_server_resolver(upstream_group_t *group, const char *host,
         return -1;
     }
 
+    if (strlen(host) >= sizeof(group->servers[0].peer_host)) {
+        return -1;
+    }
     struct sockaddr_storage addr;
     memset(&addr, 0, sizeof(addr));
     socklen_t addr_len = 0;
@@ -1367,6 +1412,7 @@ int apex_upstream_add_server_resolver(upstream_group_t *group, const char *host,
     }
     server->is_backup = is_backup;
     server->is_down = is_down;
+    snprintf(server->peer_host, sizeof(server->peer_host), "%s", host);
     snprintf(server->ip, sizeof(server->ip), "%s", ip_str[0] ? ip_str : host);
 
     atomic_init(&server->active_conns, 0);
@@ -1767,38 +1813,8 @@ int apex_proxy_forward(upstream_group_t *group, const apex_proxy_request_t *requ
                 }
                 return last_error;
             }
-            pthread_once(&g_client_ssl_once, init_client_ssl_ctx);
-            if (g_client_ssl_ctx == NULL) {
-                close(fd);
-                buffer_free(wire);
-                atomic_fetch_sub_explicit(&server->active_conns, 1, memory_order_relaxed);
-                return APEX_PROXY_ERR_CONNECT;
-            }
-            ssl = SSL_new(g_client_ssl_ctx);
+            ssl = connect_upstream_tls(fd, server, group, request);
             if (ssl == NULL) {
-                close(fd);
-                buffer_free(wire);
-                atomic_fetch_sub_explicit(&server->active_conns, 1, memory_order_relaxed);
-                return APEX_PROXY_ERR_CONNECT;
-            }
-            SSL_set_fd(ssl, fd);
-
-            const char *sni = NULL;
-            if (server->ssl_server_name[0] != '\0') {
-                sni = server->ssl_server_name;
-            } else if (group->ssl_server_name[0] != '\0') {
-                sni = group->ssl_server_name;
-            } else if (request->ssl_server_name != NULL && request->ssl_server_name[0] != '\0') {
-                sni = request->ssl_server_name;
-            } else if (server->use_ssl_sni && server->ip[0] != '\0') {
-                sni = server->ip;
-            }
-            if (sni != NULL) {
-                SSL_set_tlsext_host_name(ssl, sni);
-            }
-
-            if (SSL_connect(ssl) <= 0) {
-                SSL_free(ssl);
                 close(fd);
                 buffer_free(wire);
                 apex_upstream_record_failure(group, (size_t)selected);
@@ -2136,26 +2152,8 @@ static void probe_single_server(upstream_group_t *group, upstream_server_t *serv
     SSL *ssl = NULL;
 
     if (is_ssl) {
-        pthread_once(&g_client_ssl_once, init_client_ssl_ctx);
-        if (g_client_ssl_ctx != NULL) {
-            ssl = SSL_new(g_client_ssl_ctx);
-            if (ssl != NULL) {
-                SSL_set_fd(ssl, fd);
-                const char *sni = (server->ssl_server_name[0] != '\0') ? server->ssl_server_name : group->ssl_server_name;
-                if (sni != NULL && sni[0] != '\0') {
-                    SSL_set_tlsext_host_name(ssl, sni);
-                }
-                if (SSL_connect(ssl) <= 0) {
-                    SSL_free(ssl);
-                    ssl = NULL;
-                    success = false;
-                }
-            } else {
-                success = false;
-            }
-        } else {
-            success = false;
-        }
+        ssl = connect_upstream_tls(fd, server, group, NULL);
+        success = ssl != NULL;
     }
 
     if (success && group->health_check_uri[0] != '\0') {

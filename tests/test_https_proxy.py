@@ -35,7 +35,8 @@ def make_certificate(workdir, name):
     key = os.path.join(workdir, f"{name}-key.pem")
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", certificate,
-         "-days", "2", "-nodes", "-subj", "/CN=secure.backend.local"],
+         "-days", "2", "-nodes", "-subj", "/CN=secure.backend.local",
+         "-addext", "subjectAltName=DNS:secure.backend.local,DNS:secure.app.net,IP:127.0.0.1"],
         check=True, capture_output=True, timeout=30,
     )
     return certificate, key
@@ -129,11 +130,13 @@ class TestHttpsProxy(unittest.TestCase):
         self.upstream_thread = threading.Thread(target=run_loop, daemon=True)
         self.upstream_thread.start()
 
-    def start_apex(self, conf_content):
+    def start_apex(self, conf_content, trust_backend=True):
         with open(self.conf_path, "w") as f:
             f.write(conf_content)
         self.proc = subprocess.Popen(
             [APEX, "-c", self.conf_path],
+            env={**os.environ, "SSL_CERT_FILE": self.cert if trust_backend else os.devnull,
+                 "SSL_CERT_DIR": self.temp_dir.name},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -175,6 +178,49 @@ http {{
         conn.close()
 
         self.assertEqual(self.last_sni, "secure.backend.local")
+
+    def check_peer(self, expected_status, ssl_name="", trust_backend=True, named_group=False):
+        self.start_mock_tls_upstream()
+        directive = f"proxy_ssl_name {ssl_name};" if ssl_name else ""
+        endpoint = f"127.0.0.1:{self.upstream_tls_port}"
+        upstream = f"upstream backend {{ server {endpoint}; }}" if named_group else ""
+        target = "backend" if named_group else endpoint
+        self.start_apex(f"""
+http {{
+    {upstream}
+    server {{
+        listen 127.0.0.1:{self.port};
+        location / {{
+            proxy_pass https://{target};
+            {directive}
+        }}
+    }}
+}}
+""", trust_backend=trust_backend)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/", headers={"Host": "secure.app.net"})
+            self.assertEqual(conn.getresponse().status, expected_status)
+        finally:
+            conn.close()
+
+    def test_trusted_ip_without_sni(self):
+        self.check_peer(200)
+        self.assertIsNone(self.last_sni)
+
+    def test_static_endpoint_expands_tls_name(self):
+        self.check_peer(200, ssl_name="$host")
+        self.assertEqual(self.last_sni, "secure.app.net")
+
+    def test_named_group_uses_tls(self):
+        self.check_peer(200, ssl_name="secure.backend.local", named_group=True)
+        self.assertEqual(self.last_sni, "secure.backend.local")
+
+    def test_mismatched_dns_name(self):
+        self.check_peer(502, ssl_name="other.backend.local")
+
+    def test_unknown_issuer(self):
+        self.check_peer(502, trust_backend=False)
 
     def test_02_dynamic_https_proxy_pass(self):
         self.start_mock_tls_upstream()

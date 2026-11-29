@@ -67,17 +67,8 @@ void apex_metrics_aggregate(const worker_arg_t *workers, size_t worker_count,
     }
 
     if (workers != NULL && worker_count > 0) {
-        uint64_t worker_requests = 0;
-        uint64_t worker_2xx = 0, worker_3xx = 0, worker_4xx = 0, worker_5xx = 0;
-
         for (size_t i = 0; i < worker_count; i++) {
             const apex_worker_metrics_t *w = &workers[i].metrics;
-            worker_requests += atomic_load_explicit(&w->requests_total, memory_order_relaxed);
-            worker_2xx += atomic_load_explicit(&w->responses_2xx, memory_order_relaxed);
-            worker_3xx += atomic_load_explicit(&w->responses_3xx, memory_order_relaxed);
-            worker_4xx += atomic_load_explicit(&w->responses_4xx, memory_order_relaxed);
-            worker_5xx += atomic_load_explicit(&w->responses_5xx, memory_order_relaxed);
-
             out->bytes_sent += atomic_load_explicit(&w->bytes_sent, memory_order_relaxed);
             out->bytes_received += atomic_load_explicit(&w->bytes_received, memory_order_relaxed);
             out->duration_sum_us += atomic_load_explicit(&w->duration_sum_us, memory_order_relaxed);
@@ -87,13 +78,6 @@ void apex_metrics_aggregate(const worker_arg_t *workers, size_t worker_count,
             }
         }
 
-        if (worker_requests > 0) {
-            out->requests_total = worker_requests;
-            out->responses_2xx = worker_2xx;
-            out->responses_3xx = worker_3xx;
-            out->responses_4xx = worker_4xx;
-            out->responses_5xx = worker_5xx;
-        }
     }
 
     out->memory_rss_bytes = get_process_rss_bytes();
@@ -198,7 +182,7 @@ size_t apex_metrics_format_prometheus(const apex_aggregated_metrics_t *agg, char
     written = snprintf(dest + offset, max_len - offset,
         "apex_http_request_duration_seconds_sum %.6f\n"
         "apex_http_request_duration_seconds_count %llu\n",
-        duration_sum_sec, (unsigned long long)agg->requests_total);
+        duration_sum_sec, (unsigned long long)cumulative_count);
 
     if (written < 0 || (size_t)written >= max_len - offset) {
         return max_len > 0 ? max_len - 1 : 0;

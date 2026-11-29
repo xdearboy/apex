@@ -1,11 +1,4 @@
-/* TLS transport: SSL_CTX lifecycle and ALPN selection for listener endpoints.
- *
- * A generation owns its SSL_CTX (created from the validated configuration);
- * individual SSL objects reference it with OpenSSL's internal refcount, so
- * connections survive generation swaps and the context dies with its
- * generation. HTTP/2 negotiation lands in milestone 2b; for now ALPN only
- * selects "http/1.1" so the served protocol never exceeds what the core
- * implements. */
+/* Listener TLS contexts belong to their configuration generation. */
 #include "internal.h"
 
 #include <openssl/err.h>
@@ -18,18 +11,9 @@
 #include <stdio.h>
 #include <string.h>
 
-static unsigned char g_session_ticket_key[48];
-static pthread_once_t g_ticket_key_once = PTHREAD_ONCE_INIT;
-static bool g_ticket_key_valid = false;
-
-static void init_ticket_key(void) {
-    if (RAND_bytes(g_session_ticket_key, sizeof(g_session_ticket_key)) == 1) {
-        g_ticket_key_valid = true;
-    }
-}
-
 static void tls_error(apex_config_error_t *error, const apex_config_t *config, const apex_server_config_t *server,
                       apex_config_status_t code, const char *format, ...) {
+    if (error == NULL) return;
     memset(error, 0, sizeof(*error));
     error->code = code;
     error->line = server->line;
@@ -105,11 +89,7 @@ SSL_CTX *apex_tls_context_create(const apex_config_t *config, const apex_server_
     SSL_CTX_set_session_id_context(context, APEX_SID_CTX, sizeof(APEX_SID_CTX) - 1);
     SSL_CTX_set_timeout(context, 300);
 
-    pthread_once(&g_ticket_key_once, init_ticket_key);
-    if (g_ticket_key_valid) {
-        SSL_CTX_set_tlsext_ticket_keys(context, g_session_ticket_key, sizeof(g_session_ticket_key));
-    }
-
+    /* OpenSSL generates independent session ticket keys for each context. */
     /* The HTTP/2 send callback may complete an SSL_write across calls with
      * different buffers (nghttp2 retries pending data from its own internal
      * buffer), so partial writes and moving write buffers must be allowed.
@@ -213,21 +193,79 @@ bool apex_tls_config_has_listener(const apex_config_t *config) {
     return false;
 }
 
-/* Validation-only pass used by `-t`: build and discard every configured
- * TLS context so certificate/key problems surface without serving. */
-bool apex_tls_validate_config(const apex_config_t *config, apex_config_error_t *error) {
-    for (size_t index = 0; index < config->server_count; index++) {
-        const apex_server_config_t *server = &config->servers[index];
-        if (!server->listen_tls) {
-            continue;
-        }
-        SSL_CTX *context = apex_tls_context_create(config, server, error);
-        if (context == NULL) {
-            return false;
-        }
-        apex_tls_context_destroy(context);
+static const char *listener_host(const char *host) {
+    return host[0] ? host : "0.0.0.0";
+}
+
+bool apex_tls_same_policy(const apex_tls_config_t *a, const apex_tls_config_t *b) {
+    if (strcmp(a->certificate, b->certificate) || strcmp(a->private_key, b->private_key) ||
+        a->client_auth != b->client_auth || a->protocol_count != b->protocol_count ||
+        strcmp(a->ciphers ? a->ciphers : "", b->ciphers ? b->ciphers : "")) {
+        return false;
+    }
+    for (size_t i = 0; i < a->protocol_count; i++) {
+        if (strcmp(a->protocols[i], b->protocols[i])) return false;
     }
     return true;
+}
+
+bool apex_tls_init_listeners(apex_generation_t *generation, const apex_config_t *config,
+                             apex_config_error_t *error) {
+    for (size_t i = 0; i < config->server_count; i++) {
+        const apex_server_config_t *server = &config->servers[i];
+        bool duplicate = false;
+        for (size_t j = 0; j < i; j++) {
+            const apex_server_config_t *other = &config->servers[j];
+            if (server->listen_port != other->listen_port) continue;
+            bool same_host = strcmp(listener_host(server->listen_host), listener_host(other->listen_host)) == 0;
+            if (same_host && server->listen_tls != other->listen_tls) {
+                tls_error(error, config, server, APEX_CONFIG_ERR_SEMANTIC,
+                          "cannot mix tls and plaintext servers on one listen endpoint");
+                return false;
+            }
+            /* HTTP routes are selected by port and transport, then Host. */
+            if (server->listen_tls && other->listen_tls && !apex_tls_same_policy(&server->tls, &other->tls)) {
+                tls_error(error, config, server, APEX_CONFIG_ERR_SEMANTIC,
+                          "TLS servers on port %u must use identical certificates and TLS settings; use separate ports",
+                          (unsigned)server->listen_port);
+                return false;
+            }
+            duplicate |= same_host;
+        }
+        if (!server->listen_tls || duplicate) continue;
+        if (generation->tls_count == APEX_CONFIG_MAX_LISTENERS) {
+            tls_error(error, config, server, APEX_CONFIG_ERR_SEMANTIC, "too many TLS listen endpoints");
+            return false;
+        }
+        SSL_CTX *context = apex_tls_context_create(config, server, error);
+        if (context == NULL) return false;
+        generation->tls[generation->tls_count].server = server;
+        generation->tls[generation->tls_count++].context = context;
+    }
+    return true;
+}
+
+SSL *apex_listener_ssl_new(apex_generation_t *generation, const char *host, uint16_t port) {
+    if (generation == NULL || host == NULL) return NULL;
+    for (size_t i = 0; i < generation->tls_count; i++) {
+        const apex_server_config_t *server = generation->tls[i].server;
+        if (server->listen_port == port && strcmp(listener_host(server->listen_host), listener_host(host)) == 0) {
+            pthread_rwlock_rdlock(&generation->tls_lock);
+            SSL *ssl = SSL_new(generation->tls[i].context);
+            pthread_rwlock_unlock(&generation->tls_lock);
+            return ssl;
+        }
+    }
+    return NULL;
+}
+
+bool apex_tls_validate_config(const apex_config_t *config, apex_config_error_t *error) {
+    apex_generation_t validation = {0};
+    bool valid = apex_tls_init_listeners(&validation, config, error);
+    for (size_t i = 0; i < validation.tls_count; i++) {
+        SSL_CTX_free(validation.tls[i].context);
+    }
+    return valid;
 }
 
 bool apex_tls_reload_context(SSL_CTX *context, const char *cert_path, const char *key_path,

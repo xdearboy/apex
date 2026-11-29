@@ -711,7 +711,7 @@ static bool build_request_headers(const char *request, size_t request_length,
     }
     size_t client_ip_len = strlen(client_ip);
 
-    const char *scheme = (connection != NULL && connection->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+    const char *scheme = (connection != NULL && connection->is_tls) ? "https" : "http";
     size_t scheme_len = strlen(scheme);
 
     const char *host_val = host != NULL ? host : "";
@@ -1806,6 +1806,7 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
         host[host_length] = '\0';
     }
 
+    bool route_use_ssl = route->location != NULL && route->location->proxy_pass_ssl;
     upstream_group_t dynamic_group;
     if (route->group == NULL) {
         if (route->location != NULL && route->location->proxy_pass_dynamic) {
@@ -1825,14 +1826,13 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
                 return;
             }
             const char *target_ptr = raw_target;
-            bool dyn_use_ssl = route->location->proxy_pass_ssl;
-            uint16_t dyn_port = dyn_use_ssl ? 443 : 80;
+            uint16_t dyn_port = route_use_ssl ? 443 : 80;
             if (strncmp(target_ptr, "https://", 8) == 0) {
-                dyn_use_ssl = true;
+                route_use_ssl = true;
                 dyn_port = 443;
                 target_ptr += 8;
             } else if (strncmp(target_ptr, "http://", 7) == 0) {
-                dyn_use_ssl = false;
+                route_use_ssl = false;
                 dyn_port = 80;
                 target_ptr += 7;
             }
@@ -1870,21 +1870,8 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
                 memset(&dynamic_group, 0, sizeof(dynamic_group));
                 apex_upstream_group_init(&dynamic_group);
                 dynamic_group.policy = APEX_BALANCE_ROUND_ROBIN;
-                dynamic_group.use_ssl = dyn_use_ssl;
+                dynamic_group.use_ssl = route_use_ssl;
                 dynamic_group.use_ssl_sni = route->location->proxy_ssl_server_name;
-                if (route->location->proxy_ssl_name[0] != '\0') {
-                    router_expand_string_ex(runtime, route->location->proxy_ssl_name, dynamic_group.ssl_server_name,
-                                            sizeof(dynamic_group.ssl_server_name),
-                                            host, strlen(host),
-                                            target_text, strlen(target_text),
-                                            client_ip, client_ip ? strlen(client_ip) : 0,
-                                            "http", 4,
-                                            NULL, 0, NULL, 0, NULL, 0,
-                                            0, 0);
-                } else if (dynamic_group.use_ssl_sni) {
-                    snprintf(dynamic_group.ssl_server_name, sizeof(dynamic_group.ssl_server_name), "%s", dyn_host);
-                }
-
                 const apex_resolver_config_t *res_cfg = (route->location != NULL && route->location->resolver.is_set)
                     ? &route->location->resolver
                     : (server != NULL && server->resolver.is_set ? &server->resolver : (runtime && runtime->config ? &runtime->config->http.resolver : NULL));
@@ -1895,11 +1882,7 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
                     router_send_error(connection, server, request, request_length, 502, "Bad Gateway", "failed to resolve dynamic upstream host\n");
                     return;
                 }
-                dynamic_group.servers[0].use_ssl = dyn_use_ssl;
-                if (dynamic_group.ssl_server_name[0] != '\0') {
-                    snprintf(dynamic_group.servers[0].ssl_server_name, sizeof(dynamic_group.servers[0].ssl_server_name),
-                             "%s", dynamic_group.ssl_server_name);
-                }
+                dynamic_group.servers[0].use_ssl = route_use_ssl;
                 route->group = &dynamic_group;
             }
         } else {
@@ -1964,7 +1947,7 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
 
     char cache_key[256];
     if (caching_enabled && method_cacheable) {
-        const char *scheme = (connection != NULL && connection->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+        const char *scheme = (connection != NULL && connection->is_tls) ? "https" : "http";
         snprintf(cache_key, sizeof(cache_key), "%s:%s:%s:%s", scheme, method_text, host[0] ? host : "localhost", target_text);
 
         if (!bypass) {
@@ -2073,26 +2056,21 @@ static void router_forward_request(const apex_runtime_t *runtime, apex_config_ro
         .body = body,
         .body_len = body_length,
         .keep_alive = connection->close_after_write == 0,
-        .use_ssl = (route->group != NULL && route->group->use_ssl),
+        .use_ssl = route_use_ssl || (route->group != NULL && route->group->use_ssl),
+        .use_ssl_sni = route->location != NULL && route->location->proxy_ssl_server_name,
         .next_upstream_conditions = next_conditions,
         .next_upstream_tries = next_tries,
         .next_upstream_timeout_ms = next_timeout_ms,
     };
-    char ssl_sni_buf[128] = {0};
+    char ssl_sni_buf[257] = {0};
     if (route->location != NULL && route->location->proxy_ssl_name[0] != '\0') {
         router_expand_string_ex(runtime, route->location->proxy_ssl_name, ssl_sni_buf,
                                 sizeof(ssl_sni_buf),
                                 host, strlen(host), target_text, strlen(target_text),
                                 client_ip, client_ip ? strlen(client_ip) : 0, "http", 4,
                                 NULL, 0, NULL, 0, NULL, 0, 0, 0);
-    } else if (route->group != NULL && route->group->ssl_server_name[0] != '\0') {
-        snprintf(ssl_sni_buf, sizeof(ssl_sni_buf), "%s", route->group->ssl_server_name);
-    } else if ((route->location != NULL && route->location->proxy_ssl_server_name) ||
-               (route->group != NULL && route->group->use_ssl_sni)) {
-        snprintf(ssl_sni_buf, sizeof(ssl_sni_buf), "%s", host[0] ? host : "");
-    }
-    if (ssl_sni_buf[0] != '\0') {
-        proxy_request.ssl_server_name = ssl_sni_buf;
+        /* The last byte is a sentinel for overlong expanded identities. */
+        proxy_request.ssl_server_name = strlen(ssl_sni_buf) >= sizeof(ssl_sni_buf) - 1 ? "" : ssl_sni_buf;
     }
 
     apex_proxy_response_t proxy_response;
@@ -2524,7 +2502,7 @@ apex_generation_t *apex_generation_create(apex_config_t *config, apex_config_err
         return NULL;
     }
 
-    apex_generation_t *generation = malloc(sizeof(*generation));
+    apex_generation_t *generation = calloc(1, sizeof(*generation));
     if (generation == NULL) {
         apex_runtime_destroy(runtime);
         if (error != NULL) {
@@ -2537,46 +2515,26 @@ apex_generation_t *apex_generation_create(apex_config_t *config, apex_config_err
     atomic_init(&generation->references, 1u);
     generation->config = config;
     generation->runtime = runtime;
-    generation->tls_context = NULL;
-    runtime->active_generation = generation;
-
-    /* Validate that no two servers listening on the same (host, port) mix TLS and plaintext. */
-    const apex_server_config_t *tls_server = NULL;
-    for (size_t index = 0; index < config->server_count; index++) {
-        const apex_server_config_t *s1 = &config->servers[index];
-        if (s1->listen_tls && tls_server == NULL) {
-            tls_server = s1;
+    if (pthread_rwlock_init(&generation->tls_lock, NULL) != 0) {
+        if (error != NULL) {
+            error->code = APEX_CONFIG_ERR_RUNTIME;
+            snprintf(error->message, sizeof(error->message), "cannot initialize TLS listener lock");
         }
-        const char *h1 = s1->listen_host[0] != '\0' ? s1->listen_host : "0.0.0.0";
-        for (size_t j = index + 1; j < config->server_count; j++) {
-            const apex_server_config_t *s2 = &config->servers[j];
-            const char *h2 = s2->listen_host[0] != '\0' ? s2->listen_host : "0.0.0.0";
-            if (s1->listen_port == s2->listen_port && strcmp(h1, h2) == 0 &&
-                s1->listen_tls != s2->listen_tls) {
-                if (error != NULL) {
-                    memset(error, 0, sizeof(*error));
-                    error->code = APEX_CONFIG_ERR_SEMANTIC;
-                    error->line = s2->line;
-                    snprintf(error->file, sizeof(error->file), "%s", config->source);
-                    snprintf(error->message, sizeof(error->message),
-                             "cannot mix tls and plaintext servers on one listen endpoint");
-                }
-                free(generation);
-                apex_runtime_destroy(runtime);
-                return NULL;
-            }
-        }
+        apex_runtime_destroy(runtime);
+        free(generation);
+        return NULL;
     }
-    if (tls_server != NULL) {
-        generation->tls_context = apex_tls_context_create(config, tls_server, error);
-        if (generation->tls_context == NULL) {
-            free(generation);
-            apex_runtime_destroy(runtime);
-            return NULL;
+    if (!apex_tls_init_listeners(generation, config, error)) {
+        for (size_t i = 0; i < generation->tls_count; i++) {
+            apex_tls_context_destroy(generation->tls[i].context);
         }
-        runtime->tls_context = generation->tls_context;
+        pthread_rwlock_destroy(&generation->tls_lock);
+        apex_runtime_destroy(runtime);
+        free(generation);
+        return NULL;
     }
-
+    runtime->tls_context = generation->tls_count == 1 ? generation->tls[0].context : NULL;
+    __atomic_store_n(&runtime->active_generation, generation, __ATOMIC_RELEASE);
     return generation;
 }
 
@@ -2591,7 +2549,10 @@ void apex_generation_release(apex_generation_t *generation) {
         atomic_fetch_sub_explicit(&generation->references, 1u, memory_order_acq_rel) == 1u) {
         apex_runtime_destroy(generation->runtime);
         apex_config_free(generation->config);
-        apex_tls_context_destroy(generation->tls_context);
+        for (size_t i = 0; i < generation->tls_count; i++) {
+            apex_tls_context_destroy(generation->tls[i].context);
+        }
+        pthread_rwlock_destroy(&generation->tls_lock);
         free(generation);
     }
 }
@@ -3021,7 +2982,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
 
         apex_config_route_t route;
         uint16_t req_port = (res && res->conn) ? res->conn->listener_port : 0;
-        bool req_tls = (res && res->conn) ? (res->conn->transport == APEX_TRANSPORT_TLS) : false;
+        bool req_tls = res && res->conn && res->conn->is_tls;
         if (apex_runtime_match_ex(runtime, req_port, req_tls, host, host_length, path, match_path_length, &route)) {
             ctx.server = route.server;
             ctx.location = route.location;
@@ -3094,7 +3055,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
 
             /* Server-level return redirect */
             if (route.server != NULL && route.server->return_code > 0) {
-                const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                 char expanded[APEX_CONFIG_PATH_MAX * 2];
                 router_expand_string_ex(runtime, route.server->return_url, expanded, sizeof(expanded),
                                         host, host_length, path, path_len,
@@ -3287,7 +3248,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
                     if (conn_acquired) {
                         apex_conn_limit_release(runtime, conn_zone, client_ip);
                     }
-                    const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                    const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                     char expanded[APEX_CONFIG_PATH_MAX * 2];
                     router_expand_string_ex(runtime, route.location->return_url, expanded, sizeof(expanded),
                                             host, host_length, path, path_len,
@@ -3330,7 +3291,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
                             memcpy(extra_hdrs_buf, ctx.extra_headers, to_copy);
                             extra_hdrs_len = to_copy;
                         }
-                        const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                        const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                         extra_hdrs_len += router_build_add_headers(runtime, route.server, route.location, status,
                                                                   host, host_length, path, path_len,
                                                                   client_ip, strlen(client_ip),
@@ -3424,7 +3385,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
                         memcpy(extra_hdrs_buf, ctx.extra_headers, to_copy);
                         extra_hdrs_len = to_copy;
                     }
-                    const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                    const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                     extra_hdrs_len += router_build_add_headers(runtime, route.server, route.location, 200,
                                                               host, host_length, path, path_len,
                                                               client_ip, strlen(client_ip),
@@ -3476,7 +3437,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
                         memcpy(extra_hdrs_buf, ctx.extra_headers, to_copy);
                         extra_hdrs_len = to_copy;
                     }
-                    const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                    const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                     extra_hdrs_len += router_build_add_headers(runtime, route.server, route.location, 200,
                                                               host, host_length, path, path_len,
                                                               client_ip, strlen(client_ip),
@@ -3547,7 +3508,7 @@ void apex_dispatch_runtime(apex_app_t *app, const apex_runtime_t *runtime, const
                         memcpy(extra_hdrs_buf, ctx.extra_headers, to_copy);
                         extra_hdrs_len = to_copy;
                     }
-                    const char *scheme = (res->conn != NULL && res->conn->transport == APEX_TRANSPORT_TLS) ? "https" : "http";
+                    const char *scheme = (res->conn != NULL && res->conn->is_tls) ? "https" : "http";
                     extra_hdrs_len += router_build_add_headers(runtime, route.server, route.location, 200,
                                                               host, host_length, path, path_len,
                                                               client_ip, strlen(client_ip),
