@@ -284,6 +284,10 @@ A server with `listen ... tls` must contain a `tls` block with both
 validation error. Certificate acquisition and renewal are not part of the core
 language; they belong to an optional module.
 
+TLS settings must match across virtual hosts on the same port. Use separate ports
+for different certificates or client-authentication policies. Restart the server
+when changing listener TLS settings.
+
 Host selection is exact and case-insensitive. A server whose `server_name`
 matches the request `Host` wins. If no name matches, the first server for the
 listener is the default. A server with no `server_name` is a default server only.
@@ -316,6 +320,11 @@ upstream option and is never inferred from the port number.
 ---
 
 ## 9. `location` and `proxy_pass`
+
+HTTPS upstreams verify the certificate chain and the configured DNS name or IP address.
+When `proxy_ssl_name` is set, Apex verifies the name it specifies. Apex uses OpenSSL's
+system trust store. Set `SSL_CERT_FILE` or `SSL_CERT_DIR` in the server environment to
+use an internal CA.
 
 ```apex
 location "/" {

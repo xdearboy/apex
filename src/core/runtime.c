@@ -165,13 +165,6 @@ apex_runtime_t *apex_runtime_create(const apex_config_t *config, apex_config_err
             if (location->proxy_pass_ssl) {
                 entry->group.use_ssl = true;
                 entry->group.servers[0].use_ssl = true;
-                if (location->proxy_ssl_name[0] != '\0') {
-                    snprintf(entry->group.ssl_server_name, sizeof(entry->group.ssl_server_name), "%s", location->proxy_ssl_name);
-                    snprintf(entry->group.servers[0].ssl_server_name, sizeof(entry->group.servers[0].ssl_server_name), "%s", location->proxy_ssl_name);
-                } else if (location->proxy_ssl_server_name && location->endpoint_host != NULL) {
-                    snprintf(entry->group.ssl_server_name, sizeof(entry->group.ssl_server_name), "%s", location->endpoint_host);
-                    snprintf(entry->group.servers[0].ssl_server_name, sizeof(entry->group.servers[0].ssl_server_name), "%s", location->endpoint_host);
-                }
                 entry->group.use_ssl_sni = location->proxy_ssl_server_name;
                 entry->group.servers[0].use_ssl_sni = location->proxy_ssl_server_name;
             }

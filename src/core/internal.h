@@ -51,6 +51,7 @@
 #define APEX_CONFIG_MAX_LISTENERS 16
 
 typedef struct apex_listener_endpoint {
+    uint16_t config_port;
     char host[APEX_CONFIG_HOST_MAX];
     uint16_t port;
     bool tls;
@@ -69,6 +70,7 @@ typedef struct {
     int fd;
     int udp_fd;
     uint16_t port;
+    char host[APEX_CONFIG_HOST_MAX];
     bool tls;
     struct apex_quic_server *quic_server;
 } apex_worker_listener_t;
@@ -163,7 +165,12 @@ typedef struct {
     _Atomic unsigned references;
     apex_config_t *config;
     apex_runtime_t *runtime;
-    SSL_CTX *tls_context;
+    pthread_rwlock_t tls_lock;
+    size_t tls_count;
+    struct {
+        const apex_server_config_t *server;
+        SSL_CTX *context;
+    } tls[APEX_CONFIG_MAX_LISTENERS];
 } apex_generation_t;
 
 apex_generation_t *apex_generation_create(apex_config_t *config, apex_config_error_t *error);
@@ -176,6 +183,9 @@ SSL_CTX *apex_tls_context_create(const apex_config_t *config, const apex_server_
                                  apex_config_error_t *error);
 void apex_tls_context_destroy(SSL_CTX *context);
 bool apex_tls_config_has_listener(const apex_config_t *config);
+bool apex_tls_init_listeners(apex_generation_t *generation, const apex_config_t *config, apex_config_error_t *error);
+bool apex_tls_same_policy(const apex_tls_config_t *a, const apex_tls_config_t *b);
+SSL *apex_listener_ssl_new(apex_generation_t *generation, const char *host, uint16_t port);
 bool apex_tls_validate_config(const apex_config_t *config, apex_config_error_t *error);
 bool apex_tls_reload_context(SSL_CTX *context, const char *cert_path, const char *key_path,
                              char *err_buf, size_t err_cap);

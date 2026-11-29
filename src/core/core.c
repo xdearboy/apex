@@ -262,8 +262,8 @@ static void tls_log_error(const char *message) {
     }
 }
 
-static bool tls_accept_connection(worker_arg_t *worker, conn_t *connection) {
-    SSL *ssl = SSL_new(worker->generation->tls_context);
+static bool tls_accept_connection(worker_arg_t *worker, conn_t *connection, const apex_worker_listener_t *listener) {
+    SSL *ssl = listener ? apex_listener_ssl_new(worker->generation, listener->host, listener->port) : NULL;
     if (ssl == NULL) {
         return false;
     }
@@ -373,8 +373,7 @@ static void register_connection(worker_arg_t *worker, int fd, const apex_worker_
         worker->highest_fd = fd;
     }
     bool need_tls = listener != NULL ? listener->tls : worker->listener_tls;
-    if (need_tls && (worker->generation->tls_context == NULL ||
-                     !tls_accept_connection(worker, connection))) {
+    if (need_tls && !tls_accept_connection(worker, connection, listener)) {
         tls_log_error("tls accept setup failed");
         close_conn(worker, connection);
         return;
@@ -1487,6 +1486,42 @@ static void sweep_timeouts(worker_arg_t *worker, uint64_t now_ms) {
     }
 }
 
+#if defined(APEX_HAVE_URING)
+static bool worker_arm_uring_poll(worker_arg_t *worker) {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->ring);
+    if (sqe == NULL) {
+        return false;
+    }
+    io_uring_prep_poll_multishot(sqe, worker->epoll_fd, POLLIN);
+    io_uring_sqe_set_data64(sqe, 0x1ULL);
+    return io_uring_submit(&worker->ring) == 1;
+}
+
+static int worker_wait_uring(worker_arg_t *worker, struct epoll_event *events, int timeout_ms) {
+    struct __kernel_timespec timeout = {
+        .tv_sec = timeout_ms / 1000,
+        .tv_nsec = (timeout_ms % 1000) * 1000000L,
+    };
+    struct io_uring_cqe *cqe = NULL;
+    int status = io_uring_wait_cqe_timeout(&worker->ring, &cqe, &timeout);
+    if (status == -EINTR || status == -ETIME) {
+        return epoll_wait(worker->epoll_fd, events, MAX_EVENTS, 0);
+    }
+    if (status == 0 && cqe != NULL) {
+        bool poll_ok = io_uring_cqe_get_data64(cqe) == 0x1ULL && cqe->res >= 0;
+        bool more = (cqe->flags & IORING_CQE_F_MORE) != 0;
+        io_uring_cqe_seen(&worker->ring, cqe);
+        if (poll_ok && (more || worker_arm_uring_poll(worker))) {
+            return epoll_wait(worker->epoll_fd, events, MAX_EVENTS, 0);
+        }
+    }
+    /* A successful submit can still produce an error completion on older kernels. */
+    io_uring_queue_exit(&worker->ring);
+    worker->use_uring = false;
+    return epoll_wait(worker->epoll_fd, events, MAX_EVENTS, timeout_ms);
+}
+#endif
+
 static void *worker_main(void *arg) {
     worker_arg_t *worker = arg;
     apex_worker_set_current(worker);
@@ -1517,48 +1552,16 @@ static void *worker_main(void *arg) {
             break;
         }
 
-        int ready_events_count = 0;
         int poll_timeout_ms = (worker->connection_count > 0) ? 50 : 1000;
+        int ready_events_count;
 #if defined(APEX_HAVE_URING)
         if (worker->use_uring) {
-            struct __kernel_timespec ts = {
-                .tv_sec = (time_t)(poll_timeout_ms / 1000),
-                .tv_nsec = (long)((poll_timeout_ms % 1000) * 1000000L)
-            };
-            struct io_uring_cqe *cqe = NULL;
-            int ret = io_uring_wait_cqe_timeout(&worker->ring, &cqe, &ts);
-            if (ret == 0 && cqe != NULL) {
-                /* Multishot poll notification received. Splice completions are
-                 * normally reaped synchronously by flush_write(); ignore any
-                 * stray completion rather than mistaking it for the poll. */
-                uint64_t tag = io_uring_cqe_get_data64(cqe);
-                bool is_poll = tag == 0x1ULL;
-                bool rearm_needed = is_poll && !(cqe->flags & IORING_CQE_F_MORE);
-                io_uring_cqe_seen(&worker->ring, cqe);
-                if (rearm_needed) {
-                    struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->ring);
-                    if (sqe != NULL) {
-                        io_uring_prep_poll_multishot(sqe, worker->epoll_fd, POLLIN);
-                        io_uring_sqe_set_data64(sqe, 0x1ULL);
-                        io_uring_submit(&worker->ring);
-                    }
-                }
-                ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
-            } else if (ret == -ETIME) {
-                /* Safety net: if the poll multishot was ever lost, epoll
-                 * still delivers events instead of stalling the worker. */
-                ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
-            } else if (ret == -EINTR) {
-                ready_events_count = 0;
-            } else {
-                ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, 0);
-            }
-        } else {
+            ready_events_count = worker_wait_uring(worker, events, poll_timeout_ms);
+        } else
+#endif
+        {
             ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, poll_timeout_ms);
         }
-#else
-        ready_events_count = epoll_wait(epoll_fd, events, MAX_EVENTS, poll_timeout_ms);
-#endif
         if (ready_events_count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1776,6 +1779,7 @@ static int config_listeners(const apex_config_t *config, apex_listener_set_t *li
             }
             apex_listener_endpoint_t *ep = &listener_set->endpoints[listener_set->count++];
             snprintf(ep->host, sizeof(ep->host), "%s", server->listen_host);
+            ep->config_port = port;
             ep->port = port;
             ep->tls = tls;
             if (tls) {
@@ -1899,18 +1903,9 @@ static int prepare_worker(worker_arg_t *worker, const apex_listener_set_t *liste
 #if defined(APEX_HAVE_URING)
     worker->use_uring = false;
     worker->splice_ring_ready = false;
-    int uring_ret = io_uring_queue_init(MAX_EVENTS * 2, &worker->ring, 0);
-    if (uring_ret == 0) {
-        struct io_uring_sqe *sqe = io_uring_get_sqe(&worker->ring);
-        if (sqe != NULL) {
-            io_uring_prep_poll_multishot(sqe, worker->epoll_fd, POLLIN);
-            io_uring_sqe_set_data64(sqe, 0x1ULL);
-            if (io_uring_submit(&worker->ring) >= 0) {
-                worker->use_uring = true;
-            } else {
-                io_uring_queue_exit(&worker->ring);
-            }
-        } else {
+    if (io_uring_queue_init(MAX_EVENTS * 2, &worker->ring, 0) == 0) {
+        worker->use_uring = worker_arm_uring_poll(worker);
+        if (!worker->use_uring) {
             io_uring_queue_exit(&worker->ring);
         }
     }
@@ -1935,17 +1930,19 @@ static int prepare_worker(worker_arg_t *worker, const apex_listener_set_t *liste
         worker->listeners[li].fd = fd;
         worker->listeners[li].udp_fd = -1;
         worker->listeners[li].quic_server = NULL;
-        worker->listeners[li].port = ep->port;
+        snprintf(worker->listeners[li].host, sizeof(worker->listeners[li].host), "%s", ep->host);
+        worker->listeners[li].port = ep->config_port ? ep->config_port : ep->port;
         worker->listeners[li].tls = ep->tls;
 
-        uint32_t listen_events = EPOLLIN | EPOLLET;
+        /* The accept loop has a budget, so a nonempty queue must wake us again. */
+        uint32_t listen_events = EPOLLIN;
 #if defined(EPOLLEXCLUSIVE)
         listen_events |= EPOLLEXCLUSIVE;
 #endif
         struct epoll_event event = {.events = listen_events, .data.fd = fd};
         if (epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, fd, &event) != 0) {
             /* Fallback without EPOLLEXCLUSIVE if not supported by kernel */
-            event.events = EPOLLIN | EPOLLET;
+            event.events = EPOLLIN;
             if (epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, fd, &event) != 0) {
                 perror("apex: epoll_ctl listener");
                 for (size_t prev = 0; prev <= li; prev++) {
@@ -2071,6 +2068,20 @@ static int reload_config(apex_app_t *app, const char *path, const apex_listener_
             report_config_error("reload rejected; keeping previous configuration", &error);
             apex_config_free(config);
             return 0;
+        }
+    }
+    /* Active TLS connections adopt new routes with their original handshake. */
+    for (size_t i = 0; i < app->generation->tls_count; i++) {
+        const apex_server_config_t *old = app->generation->tls[i].server;
+        for (size_t j = 0; j < config->server_count; j++) {
+            const apex_server_config_t *next = &config->servers[j];
+            if (next->listen_tls && next->listen_port == old->listen_port &&
+                !apex_tls_same_policy(&old->tls, &next->tls)) {
+                listener_error(config, next->line, &error, "changing listener TLS policy requires a restart");
+                report_config_error("reload rejected; keeping previous configuration", &error);
+                apex_config_free(config);
+                return 0;
+            }
         }
     }
     apex_generation_t *generation = apex_generation_create(config, &error);

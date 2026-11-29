@@ -70,6 +70,7 @@ typedef struct {
 
 typedef struct {
     char ip[64];
+    char peer_host[256];
     uint16_t port;
     uint32_t weight;
     bool is_backup;
@@ -130,6 +131,7 @@ typedef struct {
     size_t body_len;
     bool keep_alive;
     bool use_ssl;
+    bool use_ssl_sni;
     const char *ssl_server_name;
     uint32_t next_upstream_conditions;
     uint32_t next_upstream_tries;

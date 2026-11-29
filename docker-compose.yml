@@ -8,9 +8,8 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
-      - "8443:8443"
     volumes:
-      - ./conf/apex.conf:/etc/apex/apex.conf:ro
+      - ./docker/apex.conf:/etc/apex/apex.conf:ro
       - ./conf/conf.d:/etc/apex/conf.d:ro
       - ./var/www/static:/var/www/static:ro
       - apex-cache:/var/cache/apex
@@ -27,11 +26,8 @@ services:
 
   backend-demo:
     image: hashicorp/http-echo:latest
-    container_name: backend-echo
     restart: unless-stopped
     command: ["-text=Hello from behind Apex Reverse Proxy!"]
-    ports:
-      - "9001:5678"
 
 volumes:
   apex-cache:

@@ -136,20 +136,67 @@ bool apex_acme_hot_reload_tls(apex_runtime_t *runtime, const char *cert_path, co
         return false;
     }
 
-    SSL_CTX *new_context = apex_tls_context_create_from_files(cert_path, key_path, err_buf, err_cap);
-    if (new_context == NULL) {
+    apex_generation_t *generation = __atomic_load_n(&runtime->active_generation, __ATOMIC_ACQUIRE);
+    if (generation == NULL || generation->tls_count == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no active TLS listener");
+        return false;
+    }
+    size_t selected = generation->tls_count;
+    for (size_t i = 0; i < generation->tls_count; i++) {
+        const apex_tls_config_t *tls = &generation->tls[i].server->tls;
+        if (!strcmp(cert_path, tls->certificate) && !strcmp(key_path, tls->private_key)) {
+            if (selected != generation->tls_count) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "certificate and key match multiple TLS listeners");
+                return false;
+            }
+            selected = i;
+        }
+    }
+    if (selected == generation->tls_count) {
+        for (size_t i = 0; i < generation->tls_count; i++) {
+            const apex_server_config_t *owner = generation->tls[i].server;
+            const char *owner_host = owner->listen_host[0] ? owner->listen_host : "0.0.0.0";
+            for (size_t j = 0; j < runtime->config->server_count; j++) {
+                const apex_server_config_t *server = &runtime->config->servers[j];
+                const char *host = server->listen_host[0] ? server->listen_host : "0.0.0.0";
+                if (server->listen_tls && server->listen_port == owner->listen_port && !strcmp(host, owner_host) &&
+                    server->acme.enabled && !strcmp(cert_path, server->acme.cert_path) &&
+                    !strcmp(key_path, server->acme.key_path)) {
+                    if (selected != generation->tls_count) {
+                        if (err_buf && err_cap) snprintf(err_buf, err_cap, "ACME paths match multiple TLS listeners");
+                        return false;
+                    }
+                    selected = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (selected == generation->tls_count) {
+        if (generation->tls_count != 1) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "ACME paths must identify one TLS listener");
+            return false;
+        }
+        selected = 0;
+    }
+    apex_server_config_t renewed = *generation->tls[selected].server;
+    renewed.tls.certificate = (char *)cert_path;
+    renewed.tls.private_key = (char *)key_path;
+    apex_config_error_t error = {0};
+    SSL_CTX *replacement = apex_tls_context_create(runtime->config, &renewed, &error);
+    if (replacement == NULL) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", error.message);
         return false;
     }
 
-    /* Atomically update runtime->tls_context and active generation's context */
-    void *old_context = NULL;
-    __atomic_exchange(&runtime->tls_context, &new_context, &old_context, __ATOMIC_SEQ_CST);
-    if (runtime->active_generation != NULL) {
-        apex_generation_t *gen = (apex_generation_t *)runtime->active_generation;
-        void *old_gen_ctx = NULL;
-        __atomic_exchange(&gen->tls_context, &new_context, &old_gen_ctx, __ATOMIC_SEQ_CST);
+    pthread_rwlock_wrlock(&generation->tls_lock);
+    SSL_CTX *previous = generation->tls[selected].context;
+    generation->tls[selected].context = replacement;
+    if (generation->tls_count == 1) {
+        __atomic_store_n(&runtime->tls_context, replacement, __ATOMIC_RELEASE);
     }
-    (void)old_context;
+    pthread_rwlock_unlock(&generation->tls_lock);
+    SSL_CTX_free(previous);
     return true;
 }
 

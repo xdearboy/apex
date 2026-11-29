@@ -11,12 +11,17 @@ Covers:
 import http.client
 import os
 import re
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+
+from test_tls import make_certificate
 
 APEX = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("./apex")
 START_TIMEOUT = 10.0
@@ -104,6 +109,18 @@ http {{
 """
         self.start_apex(conf)
 
+        # Before any request has completed, the scrape itself counts as an
+        # incoming request but does not yet contribute a duration sample.
+        scrape = http.client.HTTPConnection("127.0.0.1", self.port2, timeout=2.0)
+        try:
+            scrape.request("GET", "/metrics")
+            first_metrics = scrape.getresponse().read().decode("utf-8")
+        finally:
+            scrape.close()
+        self.assertRegex(first_metrics, r"(?m)^apex_http_requests_total 1$")
+        self.assertRegex(first_metrics, r'(?m)^apex_http_request_duration_seconds_bucket\{le="\+Inf"\} 0$')
+        self.assertRegex(first_metrics, r"(?m)^apex_http_request_duration_seconds_count 0$")
+
         # 1. Test Port 1 HTTP Redirect
         conn1 = http.client.HTTPConnection("127.0.0.1", self.port1, timeout=2.0)
         conn1.request("GET", "/test-path?param=1")
@@ -145,6 +162,67 @@ http {{
         self.assertIsNotNone(m, "apex_http_requests_total metric missing in Prometheus output")
         total_reqs = int(m.group(1))
         self.assertGreaterEqual(total_reqs, 2)
+
+    def tls_server(self, port, certificate, key, auth="off"):
+        return f"""
+            server {{
+                listen "127.0.0.1:{port}" tls;
+                tls {{
+                    certificate "{certificate}";
+                    private_key "{key}";
+                    client_auth {auth};
+                }}
+                location / {{ return 200 "ok"; }}
+            }}
+        """
+
+    def test_separate_tls_ports_serve_their_own_certificates(self):
+        first = make_certificate(self.temp_dir.name, "first")
+        second = make_certificate(self.temp_dir.name, "second")
+        self.start_apex("worker_processes 1; http {" +
+                        self.tls_server(self.port1, *first) + self.tls_server(self.port2, *second) + "}")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        for port, certificate in [(self.port1, first[0]), (self.port2, second[0])]:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                with context.wrap_socket(sock, server_hostname="localhost") as tls:
+                    expected = ssl.PEM_cert_to_DER_cert(Path(certificate).read_text())
+                    self.assertEqual(tls.getpeercert(binary_form=True), expected)
+
+    def test_client_auth_per_port(self):
+        pair = make_certificate(self.temp_dir.name, "server")
+        self.start_apex("worker_processes 1; http {" +
+                        self.tls_server(self.port1, *pair) + self.tls_server(self.port2, *pair, auth="required") + "}")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection(("127.0.0.1", self.port1), timeout=2) as sock:
+            with context.wrap_socket(sock, server_hostname="localhost") as tls:
+                self.assertIsNotNone(tls.getpeercert(binary_form=True))
+        with socket.create_connection(("127.0.0.1", self.port2), timeout=2) as sock:
+            with self.assertRaises(ssl.SSLError):
+                context.wrap_socket(sock, server_hostname="localhost")
+
+    def test_http3_uses_tls_listener_route(self):
+        curl = shutil.which("curl")
+        if curl is None or "HTTP3" not in subprocess.check_output([curl, "--version"], text=True):
+            self.skipTest("curl lacks HTTP/3 support")
+        pair = make_certificate(self.temp_dir.name, "quic")
+        plain = f'server {{ listen 127.0.0.1:{self.port1}; location / {{ return 200 "plain"; }} }}'
+        self.start_apex("worker_processes 1; http {" + plain + self.tls_server(self.port2, *pair) + "}")
+        result = subprocess.run([curl, "--noproxy", "*", "--http3-only", "-ksS", f"https://127.0.0.1:{self.port2}/"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(result.stdout, "ok")
+
+    def test_shared_port_rejects_conflicting_tls_policy(self):
+        pair = make_certificate(self.temp_dir.name, "server")
+        content = "http {" + self.tls_server(self.port1, *pair) + self.tls_server(self.port1, *pair, auth="required") + "}"
+        Path(self.conf_path).write_text(content)
+        result = subprocess.run([APEX, "-t", "-c", self.conf_path], capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"identical certificates and TLS settings", result.stderr)
 
     def test_sighup_reload_keeps_listeners(self):
         conf1 = f"""

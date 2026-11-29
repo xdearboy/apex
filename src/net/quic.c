@@ -142,7 +142,7 @@ struct apex_quic_server {
     worker_arg_t *worker;
     int udp_fd;
     uint16_t port;
-    SSL_CTX *ssl_ctx;
+    char host[APEX_CONFIG_HOST_MAX];
     apex_quic_cid_entry_t *cid_map[QUIC_CONN_MAP_SIZE];
     apex_quic_conn_t *all_conns;
     size_t connection_count;
@@ -958,13 +958,9 @@ apex_quic_server_t *apex_quic_server_create(worker_arg_t *worker, int udp_fd,
     }
     server->worker = worker;
     server->udp_fd = udp_fd;
-    server->port = ep->port;
+    server->port = ep->config_port ? ep->config_port : ep->port;
 
-    /* Use existing generation SSL_CTX if available */
-    if (worker->generation != NULL && worker->generation->tls_context != NULL) {
-        server->ssl_ctx = worker->generation->tls_context;
-    }
-
+    snprintf(server->host, sizeof(server->host), "%s", ep->host);
     return server;
 }
 
@@ -983,14 +979,6 @@ void apex_quic_server_destroy(apex_quic_server_t *server) {
 
 void apex_quic_process_read(apex_quic_server_t *server) {
     if (server == NULL || server->udp_fd < 0) {
-        return;
-    }
-
-    /* Refresh ssl_ctx from generation if needed */
-    if (server->worker->generation != NULL && server->worker->generation->tls_context != NULL) {
-        server->ssl_ctx = server->worker->generation->tls_context;
-    }
-    if (server->ssl_ctx == NULL) {
         return;
     }
 
@@ -1071,7 +1059,7 @@ void apex_quic_process_read(apex_quic_server_t *server) {
             conn->path.remote.addr = (struct sockaddr *)&conn->peer_addr;
             conn->path.remote.addrlen = conn->peer_addrlen;
 
-            conn->ssl = SSL_new(server->ssl_ctx);
+            conn->ssl = apex_listener_ssl_new(server->worker->generation, server->host, server->port);
             if (conn->ssl == NULL) {
                 free(conn);
                 continue;

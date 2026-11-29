@@ -5,14 +5,13 @@
 FROM golang:1.24-bookworm AS go-builder
 WORKDIR /build/modules/mod_coraza
 COPY modules/mod_coraza/go.mod modules/mod_coraza/go.sum* ./
-RUN go mod download || true
+RUN go mod download
 COPY modules/mod_coraza/ ./
 RUN go build -buildvcs=false -buildmode=c-shared -o libcoraza_bridge.so coraza_bridge.go
 
 # Stage 2: Compile Apex C23 engine with io_uring and HTTP/3
 FROM debian:trixie-slim AS c-builder
-RUN sed -i 's/Suites: trixie trixie-updates/Suites: trixie trixie-updates trixie-backports/g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
-    && echo "deb http://deb.debian.org/debian trixie-backports main" >> /etc/apt/sources.list.d/backports.list \
+RUN echo "deb http://deb.debian.org/debian trixie-backports main" >> /etc/apt/sources.list.d/backports.list \
     && apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
@@ -26,6 +25,7 @@ RUN sed -i 's/Suites: trixie trixie-updates/Suites: trixie trixie-updates trixie
     libngtcp2-dev \
     libngtcp2-crypto-ossl-dev \
     libnghttp3-dev \
+    libwasmedge-dev \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -36,11 +36,13 @@ COPY examples/ examples/
 COPY modules/ modules/
 COPY Makefile ./
 
-# Copy prebuilt coraza bridge from stage 1
+RUN make clean
+
+# Restore the Coraza bridge after clean; it was built in the Go stage.
 COPY --from=go-builder /build/modules/mod_coraza/libcoraza_bridge.so modules/mod_coraza/
 COPY --from=go-builder /build/modules/mod_coraza/libcoraza_bridge.h modules/mod_coraza/
 
-RUN make clean && make -j$(nproc)
+RUN make -j"$(nproc)"
 
 # Stage 3: Minimal secure runtime image (~30MB)
 FROM debian:trixie-slim AS runtime
@@ -56,6 +58,7 @@ RUN echo "deb http://deb.debian.org/debian trixie-backports main" >> /etc/apt/so
     libngtcp2-16 \
     libngtcp2-crypto-ossl0 \
     libnghttp3-9 \
+    libwasmedge0 \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r apex --gid 10001 \
@@ -69,7 +72,7 @@ COPY conf/apex.conf /etc/apex/apex.conf
 COPY conf/conf.d/ /etc/apex/conf.d/
 
 USER apex
-EXPOSE 8080 8443
+EXPOSE 8080
 STOPSIGNAL SIGQUIT
 
 ENTRYPOINT ["/usr/bin/apex"]
